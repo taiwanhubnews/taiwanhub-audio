@@ -64,4 +64,6 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           source ~/venv/bin/activate
+          # 簡體轉繁體用（很小，幾秒就裝好）
+          pip install -q opencc-python-reimplemented || true
           python make_audio.py
