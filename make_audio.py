@@ -33,12 +33,24 @@ def r2_account_id(v):
     return v
 
 
+def r2_key(name, length):
+    # 金鑰前後常會不小心多帶空白或換行；長度不對通常是貼錯欄位（例如把 Token value 當成 Secret Access Key）
+    v = os.environ[name].strip()
+    if not re.fullmatch(r"[0-9a-f]{%d}" % length, v):
+        sys.exit("%s 看起來不對：應該是 %d 個英數字，現在是 %d 個字。請到 Cloudflare R2 的 API token 頁面重新複製，"
+                 "R2_ACCESS_KEY_ID 用「Access Key ID」，R2_SECRET_ACCESS_KEY 用「Secret Access Key」，不要用「Token value」" % (name, length, len(v)))
+    return v
+
+
+from botocore.config import Config
 s3 = boto3.client(
     "s3",
     endpoint_url="https://%s.r2.cloudflarestorage.com" % r2_account_id(os.environ["R2_ACCOUNT_ID"]),
-    aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
-    aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+    aws_access_key_id=r2_key("R2_ACCESS_KEY_ID", 32),
+    aws_secret_access_key=r2_key("R2_SECRET_ACCESS_KEY", 64),
     region_name="auto",
+    # 新版 boto3 預設會加 R2 不支援的檢查碼表頭，關掉比較保險
+    config=Config(signature_version="s3v4", request_checksum_calculation="when_required", response_checksum_validation="when_required"),
 )
 
 
@@ -94,8 +106,13 @@ def speak(text, lang, out_wav):
     if lang not in _models:
         from melo.api import TTS
         m = TTS(language="ZH" if lang == "zh" else "EN", device="cpu")
-        ids = m.hps.data.spk2id
-        spk = ids["ZH"] if lang == "zh" else ids.get(EN_SPEAKER, ids.get("EN-US", list(ids.values())[0]))
+        ids = m.hps.data.spk2id                     # 不是一般的 dict，沒有 .get，要用 keys() 和 []
+        names = list(ids.keys())
+        want = "ZH" if lang == "zh" else EN_SPEAKER
+        if want not in names:
+            want = "EN-US" if "EN-US" in names else names[0]
+        spk = ids[want]
+        log("speaker", lang, want, "of", names)
         _models[lang] = (m, spk)
         log("loaded MeloTTS", lang)
     m, spk = _models[lang]
