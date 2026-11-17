@@ -20,6 +20,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # GitHub 的机器预装了很多用不到的东西（.NET、Android、Haskell…），先清掉，腾出空间
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
@@ -33,7 +39,7 @@ jobs:
             ~/venv
             ~/.cache/huggingface
             ~/nltk_data
-          key: melotts-v1-${{ runner.os }}
+          key: melotts-v2-cpu-${{ runner.os }}
 
       - name: Install ffmpeg
         run: which ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
@@ -44,7 +50,9 @@ jobs:
           python -m venv ~/venv
           source ~/venv/bin/activate
           pip install --upgrade pip wheel
-          pip install git+https://github.com/myshell-ai/MeloTTS.git boto3 requests
+          # 机器没有显示卡：先装纯 CPU 版的 PyTorch（约 200 MB），不然会抓好几 GB 的 NVIDIA 套件把硬盘塞满
+          pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir git+https://github.com/myshell-ai/MeloTTS.git boto3 requests
           python -m unidic download
           python -c "import nltk; [nltk.download(x) for x in ['averaged_perceptron_tagger_eng','averaged_perceptron_tagger','cmudict']]"
 
