@@ -37,12 +37,14 @@ jobs:
         with:
           path: |
             ~/venv
+            ~/venv-kokoro
             ~/.cache/huggingface
             ~/nltk_data
-          key: melotts-v2-cpu-${{ runner.os }}
+          key: melotts-v3-kokoro-cpu-${{ runner.os }}
 
-      - name: Install ffmpeg
-        run: which ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      # ffmpeg 轉檔；espeak-ng 給 Kokoro 念字典裡沒有的英文字
+      - name: Install ffmpeg and espeak-ng
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng
 
       - name: Install MeloTTS
         if: steps.cache.outputs.cache-hit != 'true'
@@ -55,6 +57,15 @@ jobs:
           pip install --no-cache-dir git+https://github.com/myshell-ai/MeloTTS.git boto3 requests
           python -m unidic download
           python -c "import nltk; [nltk.download(x) for x in ['averaged_perceptron_tagger_eng','averaged_perceptron_tagger','cmudict']]"
+          deactivate
+          # 英文語音 Kokoro：跟 MeloTTS 的套件版本會打架，裝在另一個虛擬環境
+          python -m venv ~/venv-kokoro
+          ~/venv-kokoro/bin/pip install --upgrade pip wheel
+          ~/venv-kokoro/bin/pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          ~/venv-kokoro/bin/pip install --no-cache-dir "kokoro>=0.9.4"
+          ~/venv-kokoro/bin/python -m spacy download en_core_web_sm
+          # 先把模型和兩種聲音下載好，存進快取
+          ~/venv-kokoro/bin/python -c "from kokoro import KPipeline; p = KPipeline(lang_code='a'); p.load_voice('am_michael'); p.load_voice('af_heart')"
 
       - name: Make audio
         env:
@@ -62,6 +73,9 @@ jobs:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          # 英文聲音：am_michael（男聲，沉穩像主播）或 af_heart（女聲，自然）；改成 melo 就換回原本的聲音
+          EN_ENGINE: kokoro
+          EN_VOICE: am_michael
         run: |
           source ~/venv/bin/activate
           # 簡體轉繁體用（很小，幾秒就裝好）
