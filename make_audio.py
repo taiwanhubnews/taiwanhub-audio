@@ -98,6 +98,52 @@ def api_post(path, body):
     return r.json()
 
 
+# ---------- 簡體轉繁體（台灣用語）：中文 Podcast 的節目說明、網站上的 Podcast 網頁要用繁體 ----------
+# 套件 opencc-python-reimplemented 由 audio.yml 安裝；萬一沒裝到也不會出錯，只是先不轉
+try:
+    from opencc import OpenCC
+    try:
+        _cc = OpenCC("s2twp")
+    except Exception:
+        _cc = OpenCC("s2twp.json")
+except Exception as e:
+    _cc = None
+    print("opencc not available:", repr(e)[:200], flush=True)
+# 跟網站上的轉換一樣，再修掉幾個台灣不這樣用的字
+FIX = [("稽核", "審核"), ("登錄", "登入"), ("覈", "核"), ("臺", "台"), ("釋出", "發布"), ("回復", "回覆"), ("賬", "帳")]
+
+
+def to_trad(t):
+    if not _cc or not t:
+        return t
+    t = _cc.convert(t)
+    for a, b in FIX:
+        t = t.replace(a, b)
+    return t
+
+
+def add_trad(items):
+    # 每則新聞的重點 p 是簡體，另外存一份繁體 pt（簡體網頁還是用 p）
+    if _cc:
+        for it in items:
+            if it.get("p"):
+                it["pt"] = to_trad(it["p"])
+    return items
+
+
+def fix_old_podcasts():
+    # 以前做好的中文集數還沒有繁體，補上
+    if not _cc:
+        return
+    try:
+        eps = api_get("/audiojob/podcast-fix").get("episodes", [])
+        for e in eps:
+            api_post("/audiojob/podcast-items", {"day": e["day"], "lang": e["lang"], "items": add_trad(e["items"])})
+        log("traditional chinese added to", len(eps), "old episodes")
+    except Exception as e:
+        log("fix old podcasts FAILED", repr(e)[:300])
+
+
 # ---------- MeloTTS（第一次用才載入，載入要十幾秒）----------
 _models = {}
 
@@ -185,7 +231,8 @@ def do_podcast(jobs, tried):
             sec = seconds(mp)
             size = upload(mp, k)
             api_post("/audiojob/podcast-done", {"day": j["day"], "lang": j["lang"], "key": k, "bytes": size,
-                                                 "seconds": sec, "title": j["title"], "items": j["items"]})
+                                                 "seconds": sec, "title": j["title"],
+                                                 "items": add_trad(j["items"]) if j["lang"] == "zh" else j["items"]})
             log("podcast", k, "%.0fs" % sec, size, "bytes")
         except Exception as e:
             log("podcast FAILED", k, repr(e)[:300])
@@ -242,6 +289,7 @@ def main():
             do_podcast(pc, tried_pc)
             continue
         break
+    fix_old_podcasts()
     convert_old(CONVERT_LIMIT)
     shutil.rmtree(TMP, ignore_errors=True)
     log("all done")
