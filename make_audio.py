@@ -8,7 +8,7 @@
 #   R2_SECRET_ACCESS_KEY  R2 API token 的 Secret Access Key
 # 可以不設的：SITE（預設 https://taiwanhubnews.com）、R2_BUCKET（預設 taiwanhubnews-media）、
 #             MAX_MINUTES（預設 45）、CONVERT_LIMIT（每次把幾個舊 WAV 轉成 MP3，預設 150）、EN_SPEAKER（預設 EN-US）
-import os, sys, time, json, shutil, subprocess, tempfile
+import os, re, sys, time, json, shutil, subprocess, tempfile
 import requests, boto3
 
 SITE = os.environ.get("SITE", "https://taiwanhubnews.com").rstrip("/")
@@ -21,9 +21,21 @@ T0 = time.time()
 TMP = tempfile.mkdtemp(prefix="thaudio-")
 HDR = {"X-Audio-Key": KEY, "User-Agent": "taiwanhub-audio/1.0"}
 
+def r2_account_id(v):
+    # 不管存的是純 ID，還是整個 endpoint 網址（https://xxxx.r2.cloudflarestorage.com/…），都只取出中間那串 ID
+    v = v.strip().strip("/")
+    v = re.sub(r"^[a-z]+:/+", "", v, flags=re.I)
+    v = v.split("/")[0]
+    v = re.sub(r"\.r2\.cloudflarestorage\.com$", "", v, flags=re.I)
+    v = v.split(".")[0]
+    if not re.fullmatch(r"[0-9a-f]{32}", v):
+        sys.exit("R2_ACCOUNT_ID 看起來不對（應該是 32 個英數字），請到 GitHub Secrets 檢查")
+    return v
+
+
 s3 = boto3.client(
     "s3",
-    endpoint_url="https://%s.r2.cloudflarestorage.com" % os.environ["R2_ACCOUNT_ID"],
+    endpoint_url="https://%s.r2.cloudflarestorage.com" % r2_account_id(os.environ["R2_ACCOUNT_ID"]),
     aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
     aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
     region_name="auto",
