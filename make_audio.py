@@ -1,0 +1,222 @@
+# 台灣樞紐：用 MeloTTS 產生新聞摘要語音和每日 Podcast，轉成 MP3 存進 R2
+# 由 GitHub Actions 執行（.github/workflows/audio.yml），也可以在自己的 Linux 電腦上跑
+#
+# 需要的環境變數（GitHub 倉庫 Settings → Secrets → Actions）：
+#   AUDIO_KEY             跟網站 wrangler secret AUDIO_KEY 同一串
+#   R2_ACCOUNT_ID         R2 endpoint 網址中間那串
+#   R2_ACCESS_KEY_ID      R2 API token 的 Access Key ID
+#   R2_SECRET_ACCESS_KEY  R2 API token 的 Secret Access Key
+# 可以不設的：SITE（預設 https://taiwanhubnews.com）、R2_BUCKET（預設 taiwanhubnews-media）、
+#             MAX_MINUTES（預設 45）、CONVERT_LIMIT（每次把幾個舊 WAV 轉成 MP3，預設 150）、EN_SPEAKER（預設 EN-US）
+import os, sys, time, json, shutil, subprocess, tempfile
+import requests, boto3
+
+SITE = os.environ.get("SITE", "https://taiwanhubnews.com").rstrip("/")
+KEY = os.environ["AUDIO_KEY"]
+BUCKET = os.environ.get("R2_BUCKET", "taiwanhubnews-media")
+MAX_SEC = float(os.environ.get("MAX_MINUTES", "45")) * 60
+CONVERT_LIMIT = int(os.environ.get("CONVERT_LIMIT", "150"))
+EN_SPEAKER = os.environ.get("EN_SPEAKER", "EN-US")
+T0 = time.time()
+TMP = tempfile.mkdtemp(prefix="thaudio-")
+HDR = {"X-Audio-Key": KEY, "User-Agent": "taiwanhub-audio/1.0"}
+
+s3 = boto3.client(
+    "s3",
+    endpoint_url="https://%s.r2.cloudflarestorage.com" % os.environ["R2_ACCOUNT_ID"],
+    aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+    aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+    region_name="auto",
+)
+
+
+def log(*a):
+    print("[%4.0fs]" % (time.time() - T0), *a, flush=True)
+
+
+def time_left():
+    return MAX_SEC - (time.time() - T0)
+
+
+def run(cmd):
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def to_mp3(src, dst):
+    # 語音用單聲道 64kbps，一分鐘約 0.5 MB（原本的 WAV 一分鐘約 5 MB）
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ac", "1", "-ar", "44100", "-b:a", "64k", dst])
+
+
+def to_wav(src, dst):
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", dst])
+
+
+def seconds(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                         check=True, capture_output=True, text=True).stdout.strip()
+    return float(out or 0)
+
+
+def upload(path, key):
+    s3.upload_file(path, BUCKET, key, ExtraArgs={"ContentType": "audio/mpeg", "CacheControl": "public, max-age=86400"})
+    return os.path.getsize(path)
+
+
+def api_get(path):
+    r = requests.get(SITE + path, headers=HDR, timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+
+def api_post(path, body):
+    r = requests.post(SITE + path, headers=HDR, json=body, timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+
+# ---------- MeloTTS（第一次用才載入，載入要十幾秒）----------
+_models = {}
+
+
+def speak(text, lang, out_wav):
+    if lang not in _models:
+        from melo.api import TTS
+        m = TTS(language="ZH" if lang == "zh" else "EN", device="cpu")
+        ids = m.hps.data.spk2id
+        spk = ids["ZH"] if lang == "zh" else ids.get(EN_SPEAKER, ids.get("EN-US", list(ids.values())[0]))
+        _models[lang] = (m, spk)
+        log("loaded MeloTTS", lang)
+    m, spk = _models[lang]
+    m.tts_to_file(text, spk, out_wav, speed=1.0, quiet=True)
+
+
+# ---------- 1. 新聞摘要語音 ----------
+def do_tts(jobs, tried):
+    done = []
+    for j in jobs:
+        if time_left() < 120:
+            break
+        k = j["key"]
+        if k in tried or not j.get("text"):
+            continue
+        tried.add(k)
+        try:
+            w = os.path.join(TMP, "a.wav")
+            mp = os.path.join(TMP, "a.mp3")
+            speak(j["text"], j["lang"], w)
+            to_mp3(w, mp)
+            size = upload(mp, k)
+            done.append({"id": j["id"], "lang": j["lang"], "key": k, "bytes": size, "chars": len(j["text"])})
+            log("tts", k, size, "bytes")
+        except Exception as e:
+            log("tts FAILED", k, repr(e)[:300])
+        if len(done) >= 10:                       # 每 10 則回報一次，萬一中途停掉也不會白做
+            api_post("/audiojob/tts-done", {"items": done})
+            done = []
+    if done:
+        api_post("/audiojob/tts-done", {"items": done})
+
+
+# ---------- 2. 每日 Podcast：開場、國名、結尾現念，中間接上每則新聞的語音 ----------
+def silence(path, sec):
+    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", str(sec), "-c:a", "pcm_s16le", path])
+
+
+def do_podcast(jobs, tried):
+    gap = os.path.join(TMP, "gap.wav")
+    if not os.path.exists(gap):
+        silence(gap, 0.6)
+    for j in jobs:
+        if time_left() < 180:
+            break
+        k = j["key"]
+        if k in tried:
+            continue
+        tried.add(k)
+        try:
+            parts = []
+            for i, seg in enumerate(j["segments"]):
+                w = os.path.join(TMP, "seg%03d.wav" % i)
+                if seg.get("text"):
+                    raw = os.path.join(TMP, "segraw.wav")
+                    speak(seg["text"], j["lang"], raw)
+                    to_wav(raw, w)
+                else:
+                    raw = os.path.join(TMP, "segraw.bin")
+                    s3.download_file(BUCKET, seg["key"], raw)    # 可能還是舊的 WAV，也可能已經是 MP3，ffmpeg 都讀得懂
+                    to_wav(raw, w)
+                parts += [w, gap]
+            lst = os.path.join(TMP, "list.txt")
+            with open(lst, "w") as f:
+                f.write("".join("file '%s'\n" % p for p in parts[:-1]))
+            whole = os.path.join(TMP, "episode.wav")
+            run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", whole])
+            mp = os.path.join(TMP, "episode.mp3")
+            to_mp3(whole, mp)
+            sec = seconds(mp)
+            size = upload(mp, k)
+            api_post("/audiojob/podcast-done", {"day": j["day"], "lang": j["lang"], "key": k, "bytes": size,
+                                                 "seconds": sec, "title": j["title"], "items": j["items"]})
+            log("podcast", k, "%.0fs" % sec, size, "bytes")
+        except Exception as e:
+            log("podcast FAILED", k, repr(e)[:300])
+
+
+# ---------- 3. 把以前 Cloudflare 產生的 WAV（檔名是 .mp3）轉成真正的 MP3，空間省九成 ----------
+def convert_old(limit):
+    n = 0
+    token = None
+    while n < limit and time_left() > 120:
+        kw = {"Bucket": BUCKET, "Prefix": "tts/", "MaxKeys": 1000}
+        if token:
+            kw["ContinuationToken"] = token
+        page = s3.list_objects_v2(**kw)
+        for o in page.get("Contents", []):
+            if n >= limit or time_left() < 120:
+                break
+            k = o["Key"]
+            if not k.endswith(".mp3"):
+                continue
+            head = s3.get_object(Bucket=BUCKET, Key=k, Range="bytes=0-3")["Body"].read()
+            if head != b"RIFF":
+                continue
+            try:
+                src = os.path.join(TMP, "old.wav")
+                mp = os.path.join(TMP, "old.mp3")
+                s3.download_file(BUCKET, k, src)
+                to_mp3(src, mp)
+                before = os.path.getsize(src)
+                after = upload(mp, k)
+                n += 1
+                log("convert", k, before, "->", after)
+            except Exception as e:
+                log("convert FAILED", k, repr(e)[:300])
+        if not page.get("IsTruncated"):
+            break
+        token = page.get("NextContinuationToken")
+    log("converted", n, "old files")
+
+
+def main():
+    tried_tts, tried_pc = set(), set()
+    # 先做新的語音，再做 Podcast（Podcast 要等當天每則都有語音）；做完一輪再問一次，直到沒事或時間到
+    for _ in range(20):
+        if time_left() < 180:
+            break
+        p = api_get("/audiojob/pending?limit=30")
+        tts = [j for j in p.get("tts", []) if j["key"] not in tried_tts]
+        if tts:
+            do_tts(tts, tried_tts)
+            continue
+        pc = [j for j in p.get("podcast", []) if j["key"] not in tried_pc]
+        if pc:
+            do_podcast(pc, tried_pc)
+            continue
+        break
+    convert_old(CONVERT_LIMIT)
+    shutil.rmtree(TMP, ignore_errors=True)
+    log("all done")
+
+
+if __name__ == "__main__":
+    main()
