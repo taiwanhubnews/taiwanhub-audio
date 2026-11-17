@@ -8,6 +8,8 @@
 #   R2_SECRET_ACCESS_KEY  R2 API token 的 Secret Access Key
 # 可以不設的：SITE（預設 https://taiwanhubnews.com）、R2_BUCKET（預設 taiwanhubnews-media）、
 #             MAX_MINUTES（預設 45）、CONVERT_LIMIT（每次把幾個舊 WAV 轉成 MP3，預設 150）、EN_SPEAKER（預設 EN-US）
+#             EN_ENGINE（英文用 kokoro 或 melo，預設 kokoro）、EN_VOICE（Kokoro 的聲音，預設 am_michael）、
+#             KOKORO_PY（Kokoro 虛擬環境的 python，預設 ~/venv-kokoro/bin/python）
 import os, re, sys, time, json, shutil, subprocess, tempfile
 import requests, boto3
 
@@ -17,6 +19,9 @@ BUCKET = os.environ.get("R2_BUCKET", "taiwanhubnews-media")
 MAX_SEC = float(os.environ.get("MAX_MINUTES", "45")) * 60
 CONVERT_LIMIT = int(os.environ.get("CONVERT_LIMIT", "150"))
 EN_SPEAKER = os.environ.get("EN_SPEAKER", "EN-US")
+EN_ENGINE = os.environ.get("EN_ENGINE", "kokoro").lower()
+EN_VOICE = os.environ.get("EN_VOICE", "am_michael")
+KOKORO_PY = os.path.expanduser(os.environ.get("KOKORO_PY", "~/venv-kokoro/bin/python"))
 T0 = time.time()
 TMP = tempfile.mkdtemp(prefix="thaudio-")
 HDR = {"X-Audio-Key": KEY, "User-Agent": "taiwanhub-audio/1.0"}
@@ -144,11 +149,65 @@ def fix_old_podcasts():
         log("fix old podcasts FAILED", repr(e)[:300])
 
 
-# ---------- MeloTTS（第一次用才載入，載入要十幾秒）----------
+# ---------- 念不準的字：念之前換成照發音的拼法（只影響聲音，網站上的文字不變）----------
+PRON_EN = [
+    (r"\bASEAN\b", "Ah-see-ahn"),
+    (r"\bTakaichi\b", "Tah-kah-ee-chee"),
+    (r"\bSanae\b", "Sah-nah-eh"),
+    (r"\bKihara\b", "Kee-hah-rah"),
+]
+PRON_ZH = [
+    (r"(?<![A-Za-z])ASEAN(?![A-Za-z])", "東協"),        # 中文旁邊沒有「單字邊界」，不能用 \b
+]
+
+
+def fix_pron(text, lang):
+    for a, b in (PRON_ZH if lang == "zh" else PRON_EN):
+        text = re.sub(a, b, text)
+    return text
+
+
+# ---------- 英文：Kokoro（另一個虛擬環境，用 kokoro_worker.py 常駐，一句一句交給它念）----------
+_kokoro = None
+_kokoro_failed = False
+
+
+def kokoro_say(text, out_wav):
+    global _kokoro, _kokoro_failed
+    if _kokoro_failed:
+        return False
+    try:
+        if _kokoro is None:
+            if not os.path.exists(KOKORO_PY):
+                raise RuntimeError("找不到 " + KOKORO_PY)
+            worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kokoro_worker.py")
+            _kokoro = subprocess.Popen([KOKORO_PY, worker, EN_VOICE, "1.0"], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, text=True, bufsize=1)
+            hello = json.loads(_kokoro.stdout.readline() or "{}")
+            if not hello.get("ready"):
+                raise RuntimeError("kokoro 沒有啟動")
+            log("loaded Kokoro", EN_VOICE)
+        _kokoro.stdin.write(json.dumps({"text": text, "out": out_wav}) + "\n")
+        _kokoro.stdin.flush()
+        r = json.loads(_kokoro.stdout.readline() or "{}")
+        if not r.get("ok"):
+            raise RuntimeError(r.get("error") or "kokoro 沒有回應")
+        return True
+    except Exception as e:
+        # Kokoro 出問題就整次改回 MeloTTS，語音照樣做得出來
+        log("kokoro FAILED, back to MeloTTS:", repr(e)[:300])
+        _kokoro_failed = True
+        return False
+
+
+# ---------- MeloTTS（中文；英文在 Kokoro 不能用時備用。第一次用才載入，載入要十幾秒）----------
 _models = {}
 
 
 def speak(text, lang, out_wav):
+    text = fix_pron(text, lang)
+    if lang == "en" and EN_ENGINE == "kokoro" and kokoro_say(text, out_wav):
+        return
     if lang not in _models:
         from melo.api import TTS
         m = TTS(language="ZH" if lang == "zh" else "EN", device="cpu")
