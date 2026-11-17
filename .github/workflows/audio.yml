@@ -1,12 +1,14 @@
-# 台灣樞紐：每天三次產生新聞語音和 Podcast（台灣時間 06:40、12:40、18:40，都在早上抓新聞、寫完摘要之後）
-# 也可以到倉庫的 Actions → audio → Run workflow 手動跑
+# 台灣樞紐：產生新聞語音和 Podcast
+#   主要由網站觸發：重點摘要全部寫完，網站就通知這裡開始（早上 07 點、晚上 20 點抓完新聞之後）
+#   萬一通知失敗，另外每天 11:30、23:30（台灣時間）各自己檢查一次
+#   先問網站有沒有工作；沒事做就只跑「check」，十幾秒結束，不開大機器
+# 也可以到倉庫的 Actions → audio → Run workflow 手動跑；手動也一樣，語音都做好了就不會開機器
 name: audio
 
 on:
   schedule:
-    - cron: "40 22 * * *"
-    - cron: "40 4 * * *"
-    - cron: "40 10 * * *"
+    - cron: "30 3 * * *"
+    - cron: "30 15 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -14,7 +16,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 先問網站有沒有工作：有幾則語音要念、幾集 Podcast 要做
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      work: ${{ steps.ask.outputs.work }}
+    steps:
+      - name: Ask the website
+        id: ask
+        env:
+          AUDIO_KEY: ${{ secrets.AUDIO_KEY }}
+        run: |
+          n=$(curl -s --max-time 30 -H "X-Audio-Key: $AUDIO_KEY" "https://taiwanhubnews.com/audiojob/pending?limit=5" \
+              | python3 -c "import sys, json; d = json.load(sys.stdin); print(len(d.get('tts', [])) + len(d.get('podcast', [])) if d.get('ok') else 1)" 2>/dev/null || echo 1)
+          echo "work=$n" >> "$GITHUB_OUTPUT"
+          echo "有 $n 件工作"
+
   audio:
+    needs: check
+    if: needs.check.outputs.work != '0'
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
