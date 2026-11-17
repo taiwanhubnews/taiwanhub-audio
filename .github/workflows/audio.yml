@@ -1,0 +1,59 @@
+# 台灣樞紐：每天三次產生新聞語音和 Podcast（台灣時間 06:40、12:40、18:40，都在早上抓新聞、寫完摘要之後）
+# 也可以到倉庫的 Actions → audio → Run workflow 手動跑
+name: audio
+
+on:
+  schedule:
+    - cron: "40 22 * * *"
+    - cron: "40 4 * * *"
+    - cron: "40 10 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: audio
+  cancel-in-progress: false
+
+jobs:
+  audio:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      # MeloTTS 和它的模型、字典很大，存起來下次直接用，不用每次重裝（第一次大約 10 分鐘，之後 1～2 分鐘）
+      - name: Restore MeloTTS cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/venv
+            ~/.cache/huggingface
+            ~/nltk_data
+          key: melotts-v1-${{ runner.os }}
+
+      - name: Install ffmpeg
+        run: which ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+
+      - name: Install MeloTTS
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv ~/venv
+          source ~/venv/bin/activate
+          pip install --upgrade pip wheel
+          pip install git+https://github.com/myshell-ai/MeloTTS.git boto3 requests
+          python -m unidic download
+          python -c "import nltk; [nltk.download(x) for x in ['averaged_perceptron_tagger_eng','averaged_perceptron_tagger','cmudict']]"
+
+      - name: Make audio
+        env:
+          AUDIO_KEY: ${{ secrets.AUDIO_KEY }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          source ~/venv/bin/activate
+          python make_audio.py
